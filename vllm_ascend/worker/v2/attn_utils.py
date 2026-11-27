@@ -18,6 +18,7 @@
 #
 
 
+import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -69,7 +70,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     get_sfa_qsfa_packed_head_dim,
@@ -1678,6 +1679,60 @@ def _reshape_mamba_kv_cache(
     )
 
 
+def _log_sfa_kv_cache_layout(
+    vllm_config: VllmConfig,
+    layer_kv_cache_specs: Mapping[str, KVCacheSpec],
+    kv_caches: Mapping[str, Any],
+    shared_kv_cache_layers: Mapping[str, str],
+) -> None:
+    if not logger.isEnabledFor(logging.DEBUG) or not enable_sfa(vllm_config):
+        return
+
+    attn_layers = get_layers_from_vllm_config(vllm_config, MLAAttention)
+    tp_rank = get_tensor_model_parallel_rank()
+    logger.debug(
+        "[sfa-kv-cache-layout][mrv2] tp_rank=%d cache_dtype=%s indexer_kv_dtype=%s",
+        tp_rank,
+        vllm_config.cache_config.cache_dtype,
+        vllm_config.attention_config.indexer_kv_dtype,
+    )
+    for layer_name, cache in kv_caches.items():
+        shared_with = shared_kv_cache_layers.get(layer_name)
+        spec = layer_kv_cache_specs.get(shared_with or layer_name)
+        impl = getattr(attn_layers.get(layer_name), "impl", None)
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            role = "indexer"
+        elif isinstance(impl, AscendSFAImpl):
+            role = "main"
+        else:
+            continue
+
+        tensors = (cache,) if isinstance(cache, torch.Tensor) else cache
+        layouts = [
+            {
+                "shape": tuple(tensor.shape),
+                "dtype": str(tensor.dtype),
+                "stride": tensor.stride(),
+                "block_stride_bytes": tensor.stride(0) * tensor.element_size(),
+                "storage_offset_bytes": tensor.storage_offset() * tensor.element_size(),
+                "contiguous": tensor.is_contiguous(),
+            }
+            for tensor in tensors
+        ]
+        logger.debug(
+            "[sfa-kv-cache-layout][mrv2] tp_rank=%d layer=%s role=%s runtime_has_indexer=%s "
+            "shared_with=%s block_size=%s page_size_bytes=%s tensors=%s",
+            tp_rank,
+            layer_name,
+            role,
+            getattr(impl, "runtime_has_indexer", None),
+            shared_with,
+            getattr(spec, "block_size", None),
+            getattr(spec, "page_size_bytes", None),
+            layouts,
+        )
+
+
 def _reshape_kv_cache_v2(
     attn_groups: Sequence[AttentionGroup],
     kv_cache_raw_tensors: dict[str, Any],
@@ -2196,6 +2251,7 @@ def _reshape_kv_cache_v2(
 
     for layer_name, target_layer_name in shared_kv_cache_layers.items():
         kv_caches[layer_name] = kv_caches[target_layer_name]
+    _log_sfa_kv_cache_layout(vllm_config, layer_kv_cache_spec, kv_caches, shared_kv_cache_layers)
     return kv_caches
 
 
