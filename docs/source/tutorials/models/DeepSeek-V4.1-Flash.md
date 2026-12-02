@@ -285,9 +285,10 @@ For a single-node A/B comparison on A3, keep the same MemFabric configuration
 and set `VLLM_ASCEND_ENGRAM_MF_FUSED=1` before launching vLLM to fuse ID mapping,
 DRAM gather, and dequantization into one kernel. Set it to `0` (default) or
 unset it to retain the legacy three-op path. Restart all workers when changing
-the setting. The fused path requires a MemFabric wheel and compiled
-`acc_offload` extension that include `engram_entry_gather`; it does not
-silently fall back. Check the pool startup log for `lookup=fused` or `lookup=legacy`.
+the setting. Build the MemFabric wheel and its `acc_offload` extension from the
+same source revision with `get_mapped_pool` and interval-based `engram_entry_gather`
+support. The fused path uses the A3 SHARED MTE mapping to build one
+`EngramLookupDesc` per layer. Check the pool startup log for `lookup=fused` or `lookup=legacy`.
 
 For single-node DP2/TP8, set `--engram-config '{"cpu_offload":true}'` and merge
 the following object into `--additional-config`:

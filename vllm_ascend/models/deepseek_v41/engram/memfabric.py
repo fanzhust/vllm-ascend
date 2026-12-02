@@ -8,6 +8,7 @@ import ctypes
 import json
 from contextlib import suppress
 from datetime import timedelta
+from inspect import signature
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -33,6 +34,17 @@ from .memfabric_layout import (
 
 _STARTUP_TIMEOUT = timedelta(minutes=30)
 _SHUTDOWN_TIMEOUT = timedelta(seconds=60)
+
+
+def _supports_fused_lookup(offload: Any) -> bool:
+    if not all(
+        callable(getattr(offload, name, None))
+        for name in ("get_mapped_pool", "EngramLookupDesc", "engram_entry_gather")
+    ):
+        return False
+    with suppress(TypeError, ValueError):
+        return {"bounds", "bases", "device"}.issubset(signature(offload.EngramLookupDesc).parameters)
+    return False
 
 
 class EngramPoolControl:
@@ -183,6 +195,7 @@ class MemFabricEngramTableView:
     ) -> None:
         self.pool = pool
         self.segment = segment
+        self.device = device
         self.max_lookup_rows = max_lookup_rows
         self.fused_lookup_desc = None
         self.rows_per_slot = pool.layout.rows_per_slot
@@ -210,15 +223,23 @@ class MemFabricEngramTableView:
 
     def configure_fused_lookup(self, head_start: int, local_heads: int, vocab_start: int, vocab_end: int) -> None:
         if self.pool.use_fused_lookup:
+            rank_count = len(self.pool.membership.members)
+            pool_gva, rank_stride = self.pool.mapped_pool
+            # The checkpoint layout assigns remainder rows to the first ranks.
+            bounds = tuple(
+                self.segment.pool_row_base + rank * self.owner_rows + min(rank, self.extra_owners)
+                for rank in range(rank_count + 1)
+            )
+            layer_offset = self.segment.layer_base * ENTRY_BYTES
+            bases = tuple(pool_gva + rank * rank_stride + layer_offset for rank in range(rank_count))
             self.fused_lookup_desc = self.pool.offload.EngramLookupDesc(
                 head_start=head_start,
                 local_heads=local_heads,
                 vocab_start=vocab_start,
                 vocab_end=vocab_end,
-                pool_row_base=self.segment.pool_row_base,
-                owner_rows=self.owner_rows,
-                extra_owners=self.extra_owners,
-                layer_base=self.segment.layer_base,
+                bounds=bounds,
+                bases=bases,
+                device=self.device,
             )
 
     def copy_entries(self, local_row_start: int, codes: torch.Tensor, scales: torch.Tensor) -> None:
@@ -283,6 +304,7 @@ class MemFabricEngramPool:
         self.device_id = device_id
         self.membership = membership
         self.use_fused_lookup = use_fused_lookup
+        self.mapped_pool = (0, 0)
         slot_size = ((layout.rows_per_slot * ENTRY_BYTES + ONE_GIB - 1) // ONE_GIB) * ONE_GIB
         backed_bytes = layout.local_rows_span * ENTRY_BYTES
         acl = _load_acl_context_api()
@@ -292,13 +314,13 @@ class MemFabricEngramPool:
 
             self.offload = offload
             cfg = offload.OffloadConfig()
-            if not (
-                hasattr(cfg, "local_world_size")
-                and hasattr(cfg, "store_url")
-                and callable(getattr(offload, "register_entry_table", None))
+            if not (hasattr(cfg, "local_world_size") and hasattr(cfg, "store_url")):
+                raise RuntimeError("Install a MemFabric wheel with multi-node SHARED support")
+            if not use_fused_lookup and not (
+                callable(getattr(offload, "register_entry_table", None))
                 and callable(getattr(offload, "entry_gather", None))
             ):
-                raise RuntimeError("Install a MemFabric wheel with multi-node SHARED and entry_gather support")
+                raise RuntimeError("Install a MemFabric wheel with register_entry_table and entry_gather support")
             cfg.device_id = device_id
             cfg.reserve_size = slot_size
             cfg.alloc_size = slot_size
@@ -315,7 +337,12 @@ class MemFabricEngramPool:
             if not self.pointer:
                 raise RuntimeError("offload.malloc failed")
             _restore_acl_context(acl, caller_context)
-            if rc := offload.register_entry_table(ENTRY_BYTES, layout.rows_per_slot):
+            if use_fused_lookup:
+                pool_gva, rank_stride = offload.get_mapped_pool()
+                if pool_gva <= 0 or rank_stride <= 0:
+                    raise RuntimeError("offload.get_mapped_pool did not return a valid A3 SHARED MTE mapping")
+                self.mapped_pool = (pool_gva, rank_stride)
+            elif rc := offload.register_entry_table(ENTRY_BYTES, layout.rows_per_slot):
                 raise RuntimeError(f"offload.register_entry_table failed: {rc}")
             _restore_acl_context(acl, caller_context)
             self._buffer = (ctypes.c_uint8 * backed_bytes).from_address(self.pointer)
@@ -344,6 +371,7 @@ class MemFabricEngramPool:
         self.ready = False
         self.entries = None
         self._buffer = None
+        self.mapped_pool = (0, 0)
         if self.pointer:
             self.offload.free(self.pointer, 0)
             self.pointer = 0
@@ -380,12 +408,10 @@ class MemFabricEngramSession:
             if use_fused_lookup:
                 from memfabric_hybrid import offload
 
-                if not (
-                    callable(getattr(offload, "engram_entry_gather", None))
-                    and callable(getattr(offload, "EngramLookupDesc", None))
-                ):
+                if not _supports_fused_lookup(offload):
                     raise RuntimeError(
-                        "Fused MemFabric Engram lookup requires a wheel with engram_entry_gather support"
+                        "Fused MemFabric Engram lookup requires a wheel with get_mapped_pool, "
+                        "engram_entry_gather and EngramLookupDesc(bounds, bases, device) support"
                     )
             if any(len(heads) % self.control.tp for _, heads in layer_heads):
                 raise ValueError(f"Engram heads cannot be divided over TP{self.control.tp}")

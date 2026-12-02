@@ -32,6 +32,7 @@ from vllm_ascend.models.deepseek_v41.engram.memfabric import (
     MemFabricEngramLayout,
     MemFabricEngramPool,
     MemFabricEngramTableView,
+    _supports_fused_lookup,
 )
 from vllm_ascend.models.deepseek_v41.engram.memfabric_layout import EngramPoolMembership
 from vllm_ascend.models.deepseek_v41.engram.npu import (
@@ -369,8 +370,8 @@ def test_full_pipeline_back_to_back(mf_pool: _PoolFixture):
 
 @torch.inference_mode()
 def test_fused_lookup_matches_legacy(mf_pool: _PoolFixture, monkeypatch):
-    if not callable(getattr(mf_pool.pool.offload, "engram_entry_gather", None)):
-        pytest.skip("requires a MemFabric wheel with fused Engram lookup")
+    if not _supports_fused_lookup(mf_pool.pool.offload):
+        pytest.skip("requires a MemFabric wheel with interval-based fused Engram lookup")
 
     ids_cpu, _ = _pipeline_inputs(mf_pool.device)
     hashes = torch.stack((torch.full_like(ids_cpu, -1), ids_cpu), dim=1).to(mf_pool.device)
@@ -379,6 +380,7 @@ def test_fused_lookup_matches_legacy(mf_pool: _PoolFixture, monkeypatch):
     legacy = _submit_full_pipeline(mf_pool, layer, ids)
     _sync("legacy-reference")
 
+    monkeypatch.setattr(mf_pool.pool, "mapped_pool", mf_pool.pool.offload.get_mapped_pool())
     monkeypatch.setattr(mf_pool.pool, "use_fused_lookup", True)
     view = MemFabricEngramTableView(mf_pool.pool, mf_pool.views[layer].segment, MAX_LOOKUP_ROWS, mf_pool.device)
     view.configure_fused_lookup(0, 2, VOCAB_START, VOCAB_START + TABLE_ROWS)

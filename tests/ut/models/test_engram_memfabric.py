@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pure-Python contracts for model-owned MemFabric Engram storage."""
 
+import ctypes
 import json
 import socket
 import sys
@@ -34,6 +35,7 @@ from vllm_ascend.models.deepseek_v41.engram.memfabric import (
     MemFabricEngramPool,
     MemFabricEngramTableView,
 )
+from vllm_ascend.models.deepseek_v41.engram.memfabric_layout import EngramPoolMembership
 
 
 def _early_init_config(*, dp_shared_memory=True):
@@ -264,13 +266,20 @@ def test_memfabric_fused_lookup_env(monkeypatch, value, expected):
     assert envs.VLLM_ASCEND_ENGRAM_MF_FUSED is expected
 
 
-def test_memfabric_fused_lookup_rejects_old_wheel_before_mapping(monkeypatch):
+@pytest.mark.parametrize("missing_mapping", [False, True])
+def test_memfabric_fused_lookup_rejects_old_wheel_before_mapping(monkeypatch, missing_mapping):
     control = MagicMock(tp=1)
     control.plan.return_value = (1, object())
     control.exchange_errors.side_effect = RuntimeError("layout rejected")
     pool = MagicMock()
+    offload = SimpleNamespace(engram_entry_gather=MagicMock())
+    if missing_mapping:
+        offload.EngramLookupDesc = lambda *, bounds, bases, device: None
+    else:
+        offload.get_mapped_pool = MagicMock()
+        offload.EngramLookupDesc = lambda *, pool_row_base, owner_rows, extra_owners, layer_base: None
     monkeypatch.setenv("VLLM_ASCEND_ENGRAM_MF_FUSED", "1")
-    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=object()))
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=offload))
     monkeypatch.setattr(memfabric_mod, "EngramPoolControl", lambda *_: control)
     monkeypatch.setattr(memfabric_mod, "MemFabricEngramPool", pool)
 
@@ -279,18 +288,20 @@ def test_memfabric_fused_lookup_rejects_old_wheel_before_mapping(monkeypatch):
 
     stage, error = control.exchange_errors.call_args.args
     assert stage == "layout"
-    assert "requires a wheel with engram_entry_gather support" in error
+    assert "engram_entry_gather and EngramLookupDesc(bounds, bases, device) support" in error
     pool.assert_not_called()
 
 
 def test_memfabric_fused_lookup_skips_legacy_scratch_and_reuses_descriptor():
     layout = MemFabricEngramLayout.build([(1, (10, 11, 20, 23)), (14, (14, 17, 19, 24))], 2, 1, 2, 1)
     offload = SimpleNamespace(EngramLookupDesc=MagicMock(), engram_entry_gather=MagicMock(return_value=0))
+    pool_gva, rank_stride = 0x10000000000, 2 << 30
     pool = SimpleNamespace(
         membership=SimpleNamespace(members=(0, 1), rank_id=1),
         layout=layout,
         entries=torch.zeros((layout.rows_per_slot, ENTRY_BYTES), dtype=torch.uint8),
         offload=offload,
+        mapped_pool=(pool_gva, rank_stride),
         use_fused_lookup=True,
         ready=True,
     )
@@ -301,10 +312,9 @@ def test_memfabric_fused_lookup_skips_legacy_scratch_and_reuses_descriptor():
         local_heads=1,
         vocab_start=50,
         vocab_end=74,
-        pool_row_base=31,
-        owner_rows=21,
-        extra_owners=1,
-        layer_base=22,
+        bounds=(31, 53, 74),
+        bases=(pool_gva + 22 * ENTRY_BYTES, pool_gva + rank_stride + 22 * ENTRY_BYTES),
+        device=torch.device("cpu"),
     )
     assert view.global_ids is view.count is view.staging is view.staging_fp32 is None
 
@@ -444,6 +454,48 @@ def test_entry_gather_uses_memfabric_tensor_api():
     assert npu_mod._submit_memfabric_entry_gather(table) == 0
 
     offload.entry_gather.assert_called_once_with(staging, global_ids, count, device)
+
+
+@pytest.mark.parametrize(
+    ("use_fused_lookup", "mapping"), [(False, (0, 0)), (True, (0x10000000000, 1 << 30)), (True, (0, 0))]
+)
+def test_pool_sets_up_requested_lookup(monkeypatch, use_fused_lookup, mapping):
+    layout = MemFabricEngramLayout.build([(1, (4,))], 1, 0, 1, 0)
+    membership = EngramPoolMembership(pool_index=0, rank_id=0, members=(0,), local_world_size=1)
+    buffer = ctypes.create_string_buffer(layout.local_rows_span * ENTRY_BYTES)
+    pointer = ctypes.addressof(buffer)
+    offload = SimpleNamespace(
+        OffloadConfig=lambda: SimpleNamespace(local_world_size=0, store_url=""),
+        Scene=SimpleNamespace(SHARED=0),
+        initialize=MagicMock(return_value=0),
+        malloc=MagicMock(return_value=pointer),
+        get_mapped_pool=MagicMock(return_value=mapping),
+        register_entry_table=MagicMock(return_value=0),
+        entry_gather=MagicMock(),
+        free=MagicMock(),
+        uninitialize=MagicMock(),
+    )
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", SimpleNamespace(offload=offload))
+    monkeypatch.setattr(memfabric_mod, "_load_acl_context_api", MagicMock())
+    monkeypatch.setattr(memfabric_mod, "_get_acl_current_context", MagicMock())
+    monkeypatch.setattr(memfabric_mod, "_restore_acl_context", MagicMock())
+
+    if use_fused_lookup and not all(mapping):
+        with pytest.raises(RuntimeError, match="did not return a valid A3 SHARED MTE mapping"):
+            MemFabricEngramPool(0, membership, "tcp://localhost:9000", layout, use_fused_lookup=True)
+    else:
+        pool = MemFabricEngramPool(0, membership, "tcp://localhost:9000", layout, use_fused_lookup=use_fused_lookup)
+        assert pool.mapped_pool == mapping
+        pool.close()
+
+    if use_fused_lookup:
+        offload.get_mapped_pool.assert_called_once_with()
+        offload.register_entry_table.assert_not_called()
+    else:
+        offload.get_mapped_pool.assert_not_called()
+        offload.register_entry_table.assert_called_once_with(ENTRY_BYTES, layout.rows_per_slot)
+    offload.free.assert_called_once_with(pointer, 0)
+    offload.uninitialize.assert_called_once_with()
 
 
 def test_pool_close_frees_backing_before_uninitializing():
