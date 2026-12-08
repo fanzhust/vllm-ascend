@@ -219,6 +219,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "k2q_csr"
         "qsa_union_inputs"
         "hisparse_resolve_residency"
+        "hisparse_fused_copy_sfa_c8"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

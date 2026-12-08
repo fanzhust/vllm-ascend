@@ -1,0 +1,154 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file hisparse_fused_copy_sfa_c8_copy.h
+ * \brief
+ */
+
+#ifndef HISPARSE_FUSED_COPY_SFA_C8_COPY_H
+#define HISPARSE_FUSED_COPY_SFA_C8_COPY_H
+
+#include "kernel_operator.h"
+#include "hisparse_fused_copy_sfa_c8_contract.h"
+#include "hisparse_fused_copy_sfa_c8_schedule.h"
+
+namespace hisparse_fused_copy_sfa_c8 {
+using namespace AscendC;
+
+__aicore__ inline int64_t RowOffsetInRequest(GlobalTensor<int32_t> &table, uint32_t width,
+    uint32_t blocks, uint64_t tableRow, uint64_t pageStride, int32_t token, bool allowBlockZero = false)
+{
+    if (token < 0 || static_cast<uint32_t>(token) / CACHE_BLOCK_SIZE >= width) return -1;
+    const int32_t block = table.GetValue(tableRow + token / CACHE_BLOCK_SIZE);
+    return PackedRowOffset(block, blocks, pageStride, token, allowBlockZero);
+}
+
+struct CopyRoute {
+    bool copyAll = false;
+    bool hasFirstFill = false;
+};
+
+// Read device metadata on each launch so replay can change the copy route.
+__aicore__ inline CopyRoute GetCopyRoute(GM_ADDR copyCounts, GM_ADDR firstFill, GM_ADDR topkMissCounts,
+    GM_ADDR ends, GM_ADDR keyLengths, const HisparseFusedCopySfaC8TilingData &td)
+{
+    GlobalTensor<int32_t> copies, fill, misses, queries, keys;
+    copies.SetGlobalBuffer((__gm__ int32_t *)copyCounts);
+    fill.SetGlobalBuffer((__gm__ int32_t *)firstFill);
+    misses.SetGlobalBuffer((__gm__ int32_t *)topkMissCounts);
+    queries.SetGlobalBuffer((__gm__ int32_t *)ends);
+    keys.SetGlobalBuffer((__gm__ int32_t *)keyLengths);
+    CopyRoute route;
+    int32_t previous = 0;
+    for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
+        const int32_t count = copies.GetValue(b);
+        const int32_t flag = fill.GetValue(b);
+        const int32_t end = queries.GetValue(b);
+        ASSERT(count >= 0 && count <= COPY_CAPACITY);
+        ASSERT(flag == 0 || flag == 1);
+        ASSERT(IsValidQuerySegment(previous, end, td.baseParams.qSeqSize));
+        ASSERT(keys.GetValue(b) >= end - previous);
+        route.copyAll |= NeedsUnionCopy(count);
+        route.hasFirstFill |= flag == 1;
+        for (int32_t t = previous; t < end; ++t) {
+            const int32_t miss = misses.GetValue(t);
+            ASSERT(miss >= 0 && miss <= TOPK_CAPACITY && miss <= count);
+        }
+        previous = end;
+    }
+    ASSERT(previous == td.baseParams.qSeqSize);
+    return route;
+}
+
+__aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
+    GM_ADDR hotTable, GM_ADDR sourceTable, GM_ADDR copySrcIds, GM_ADDR copyDstSlots,
+    GM_ADDR copyCounts, GM_ADDR firstFill, bool copyAll,
+    const HisparseFusedCopySfaC8TilingData &td)
+{
+    TBuf<TPosition::VECIN> storage;
+    pipe.InitBuffer(storage, 2 * ALIGNED_KV_ROW_BYTES);
+    if ASCEND_IS_AIV {
+        GlobalTensor<int8_t> hg, dg;
+        GlobalTensor<int32_t> hot, source, sources, dests, sizes, fill;
+        hg.SetGlobalBuffer((__gm__ int8_t *)hbm);
+        dg.SetGlobalBuffer((__gm__ int8_t *)dram);
+        hot.SetGlobalBuffer((__gm__ int32_t *)hotTable);
+        source.SetGlobalBuffer((__gm__ int32_t *)sourceTable);
+        sources.SetGlobalBuffer((__gm__ int32_t *)copySrcIds);
+        dests.SetGlobalBuffer((__gm__ int32_t *)copyDstSlots);
+        sizes.SetGlobalBuffer((__gm__ int32_t *)copyCounts);
+        fill.SetGlobalBuffer((__gm__ int32_t *)firstFill);
+        auto buffers = storage.Get<int8_t>();
+        event_t readReady[2], writeDone[2];
+        bool wrote[2] = {false, false};
+        int64_t pendingDst[2];
+        uint32_t issued = 0, finished = 0;
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            readReady[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE2_MTE3>());
+            writeDone[slot] = static_cast<event_t>(pipe.AllocEventID<HardEvent::MTE3_MTE2>());
+        }
+        const uint32_t lanes = td.singleCoreParams.usedCoreNum * 2;
+        for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
+            if (!UsesCopyList(copyAll, fill.GetValue(b))) continue;
+            const uint32_t n = sizes.GetValue(b);
+            for (uint32_t i = GetBlockIdx(); i < n; i += lanes) {
+                const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
+                const auto so = RowOffsetInRequest(source, td.sourceWidth,
+                    td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
+                    td.dramPageStride, sources.GetValue(p));
+                const auto dest = RowOffsetInRequest(hot, td.hotWidth,
+                    td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
+                    td.hbmPageStride, dests.GetValue(p), true);
+                ASSERT(so >= 0 && dest >= 0);
+                if (so < 0 || dest < 0) continue;
+                const uint32_t slot = issued % 2;
+                if (wrote[slot]) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
+                    wrote[slot] = false;
+                }
+                auto buf = buffers[slot * ALIGNED_KV_ROW_BYTES];
+                DataCopyPad(buf, dg[so], DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0},
+                    DataCopyPadExtParams<int8_t>{false, 0, 0, 0});
+                pendingDst[slot] = dest;
+                SetFlag<HardEvent::MTE2_MTE3>(readReady[slot]);
+                ++issued;
+                if (issued - finished == 2) {
+                    const uint32_t out = finished % 2;
+                    WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
+                    DataCopyPad(hg[pendingDst[out]], buffers[out * ALIGNED_KV_ROW_BYTES],
+                        DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
+                    SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
+                    wrote[out] = true;
+                    ++finished;
+                }
+            }
+        }
+        while (finished < issued) {
+            const uint32_t out = finished % 2;
+            WaitFlag<HardEvent::MTE2_MTE3>(readReady[out]);
+            DataCopyPad(hg[pendingDst[out]], buffers[out * ALIGNED_KV_ROW_BYTES],
+                DataCopyExtParams{1, PACKED_KV_ROW_BYTES, 0, 0, 0});
+            SetFlag<HardEvent::MTE3_MTE2>(writeDone[out]);
+            wrote[out] = true;
+            ++finished;
+        }
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            if (wrote[slot]) WaitFlag<HardEvent::MTE3_MTE2>(writeDone[slot]);
+            pipe.ReleaseEventID<HardEvent::MTE2_MTE3>(readReady[slot]);
+            pipe.ReleaseEventID<HardEvent::MTE3_MTE2>(writeDone[slot]);
+        }
+    }
+    SyncAll<false>();
+}
+
+} // namespace hisparse_fused_copy_sfa_c8
+
+#endif

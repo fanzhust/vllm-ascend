@@ -46,6 +46,7 @@
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
+#include "attention/hisparse_fused_copy_sfa_c8/hisparse_fused_copy_sfa_c8_torch_adpt.h"
 #include "attention/fused_quant_lightning_indexer_manage/fused_quant_lightning_indexer_manage_torch_adpt.h"
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
@@ -144,6 +145,18 @@ c10::optional<at::Tensor> get_npu_view_from_cpu_tensor(const at::Tensor& cpu_ten
     auto keep_cpu_alive = [base = cpu_tensor](void*) mutable {};
     return at_npu::native::from_blob(mapped_data, cpu_tensor.sizes(), cpu_tensor.strides(),
                                      0, keep_cpu_alive, options, npu_device);
+}
+
+// The HiSparse allocator supplies the per-device mapped address and owns registration.
+at::Tensor hisparse_c8_host_view(const at::Tensor& host, int64_t mapped_address, c10::Device device)
+{
+    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous() && host.scalar_type() == at::kChar &&
+                    host.numel() > 0 && mapped_address > 0 && device.is_privateuseone() && device.has_index(),
+                "HiSparse requires an int8 Host view with a live device mapping.");
+    c10_npu::NPUGuard guard(device);
+    auto retain_host = [host](void*) {};
+    return at_npu::native::from_blob(reinterpret_cast<void*>(mapped_address), host.sizes(), host.strides(),
+                                     0, retain_host, host.options().device(device), device);
 }
 
 // user_device_id is the ordinal passed to torch.npu.set_device/aclrtSetDevice,
@@ -3723,6 +3736,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_fused_scatter_copy_sparse_flash_attention", torch::kPrivateUse1,
              &vllm_ascend::npu_fused_scatter_copy_sparse_flash_attention);
+
+    ops.def(
+        "npu_hisparse_fused_copy_sfa_c8(Tensor query, Tensor(a!) hbm_kv_bytes, Tensor dram_kv_bytes, "
+        "Tensor source_block_table, Tensor resident_block_table, Tensor hot_block_table, "
+        "Tensor actual_seq_lengths_query, Tensor actual_seq_lengths_key, Tensor is_first_fill, "
+        "Tensor topk_src_ids, Tensor topk_dst_slots, Tensor topk_miss_counts, "
+        "Tensor copy_src_ids, Tensor copy_dst_slots, Tensor copy_counts, float scale_value, Tensor(b!) attention_out) -> ()");
+    ops.impl("npu_hisparse_fused_copy_sfa_c8", torch::kPrivateUse1, &vllm_ascend::npu_hisparse_fused_copy_sfa_c8);
+
+    ops.def("hisparse_c8_host_view(Tensor host, int mapped_address, Device device) -> Tensor");
+    ops.impl("hisparse_c8_host_view", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::hisparse_c8_host_view);
 
     ops.def(
         "npu_fused_sparse_attention_overlap(Tensor query, Tensor(a!) selection_k_rope, "

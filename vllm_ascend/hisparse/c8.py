@@ -2,13 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """C8 payload packing, shared-slab views and physical index conversion."""
 
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
 _LATENT = 512
 _ROPE_BYTES = 128
 _SCALE_BYTES = 16
 C8_ROW_BYTES = _LATENT + _ROPE_BYTES + _SCALE_BYTES
 _INT32_MAX = 2**31 - 1
+_COPY_SFA_PAGE_ROWS = 128
 
 
 def pack_c8_components(nope: torch.Tensor, rope: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -32,6 +38,24 @@ def pack_c8_components(nope: torch.Tensor, rope: torch.Tensor, scales: torch.Ten
         ],
         dim=-1,
     )
+
+
+def c8_mapped_source_view(cache: torch.Tensor, mapping: "MappedHostTensor") -> torch.Tensor:
+    """Expose a mapped Host cache as the device-readable source for CopySFA."""
+    page_layout = (_COPY_SFA_PAGE_ROWS, 1, C8_ROW_BYTES)
+    if cache.ndim == 2:
+        if cache.shape[1] != C8_ROW_BYTES or cache.shape[0] % _COPY_SFA_PAGE_ROWS:
+            raise ValueError("HiSparse C8 Host rows must form complete 128-token pages")
+    elif cache.ndim == 3:
+        if cache.shape[1:] != (_COPY_SFA_PAGE_ROWS, C8_ROW_BYTES):
+            raise ValueError("HiSparse C8 Host pages must use 128 tokens and 656 bytes per row")
+    elif cache.ndim != 4 or cache.shape[1:] != page_layout:
+        raise ValueError("HiSparse C8 Host KV must use 128-token packed pages")
+    if cache.dtype not in (torch.int8, torch.uint8, torch.float8_e4m3fn):
+        raise ValueError("HiSparse C8 Host cache must use byte storage")
+    address = mapping.address_of(cache)
+    byte_pages = cache.view(torch.int8).view(-1, *page_layout)
+    return torch.ops._C_ascend.hisparse_c8_host_view(byte_pages, address, mapping.device)
 
 
 def c8_storage_view(cache: torch.Tensor) -> tuple[torch.Tensor, int, int, int]:

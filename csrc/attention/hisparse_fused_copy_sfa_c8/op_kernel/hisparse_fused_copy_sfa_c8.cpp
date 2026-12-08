@@ -1,0 +1,67 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file hisparse_fused_copy_sfa_c8.cpp
+ * \brief
+ */
+
+#ifndef HISPARSE_FUSED_COPY_SFA_C8_PREFETCH
+#define HISPARSE_FUSED_COPY_SFA_C8_PREFETCH 1
+#endif
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "hisparse_fused_copy_sfa_c8_template_tiling_key.h"
+#include "hisparse_fused_copy_sfa_c8_copy.h"
+
+using HisparseFusedCopySfaC8TilingDataMla = HisparseFusedCopySfaC8TilingData;
+#include "arch35/hisparse_fused_copy_sfa_c8_kernel_mla.h"
+
+template<bool SPLIT_HEADS>
+__global__ __aicore__ void hisparse_fused_copy_sfa_c8(
+    GM_ADDR query, GM_ADDR hbmKvBytes, GM_ADDR dramKvBytes,
+    GM_ADDR sourceBlockTable, GM_ADDR residentBlockTable, GM_ADDR hotBlockTable,
+    GM_ADDR actualSeqLengthsQuery, GM_ADDR actualSeqLengthsKey, GM_ADDR isFirstFill,
+    GM_ADDR topkSrcIds, GM_ADDR topkDstSlots, GM_ADDR topkMissCounts,
+    GM_ADDR copySrcIds, GM_ADDR copyDstSlots, GM_ADDR copyCounts,
+    GM_ADDR hbmKvAlias, GM_ADDR attentionOut, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    (void)hbmKvAlias;
+    GET_TILING_DATA_WITH_STRUCT(HisparseFusedCopySfaC8TilingData, tilingData, tiling);
+    AscendC::TPipe pipe;
+    GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
+    const auto route = hisparse_fused_copy_sfa_c8::GetCopyRoute(
+        copyCounts, isFirstFill, topkMissCounts, actualSeqLengthsQuery, actualSeqLengthsKey, tilingData);
+    if (route.copyAll || route.hasFirstFill) {
+        hisparse_fused_copy_sfa_c8::UnionCopy(pipe, hbmKvBytes, dramKvBytes, hotBlockTable,
+            sourceBlockTable, copySrcIds, copyDstSlots, copyCounts, isFirstFill, route.copyAll, tilingData);
+    }
+    using QueryType = typename std::conditional<ORIG_DTYPE_QUERY == DT_BF16, bfloat16_t, half>::type;
+    using Cube = typename std::conditional<g_coreType == AscendC::AIC,
+        BaseApi::QSFAMatmulService<QueryType, fp8_e4m3fn_t, float, QueryType, false, true,
+            QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, SPLIT_HEADS>,
+        BaseApi::QSFAMatmulServiceDummy<QueryType, fp8_e4m3fn_t, float, QueryType, false, true,
+            QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, SPLIT_HEADS>>::type;
+    using Vector = typename std::conditional<g_coreType == AscendC::AIC,
+        BaseApi::QSFAVectorServiceDummy<QueryType, fp8_e4m3fn_t, float, QueryType, false, true,
+            QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, SPLIT_HEADS>,
+        BaseApi::QSFAVectorService<QueryType, fp8_e4m3fn_t, float, QueryType, false, true,
+            QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, SPLIT_HEADS>>::type;
+    BaseApi::HisparseFusedCopySfaC8Mla<Cube, Vector> op;
+    op.Init(query, hbmKvBytes, topkDstSlots, topkSrcIds, hotBlockTable,
+        actualSeqLengthsQuery, actualSeqLengthsKey, attentionOut, userWorkspace, &tilingData, &pipe);
+    op.InitSourceAwareGather(dramKvBytes, sourceBlockTable, residentBlockTable, topkMissCounts,
+        isFirstFill, &tilingData, !route.copyAll,
+        userWorkspace + hisparse_fused_copy_sfa_c8::AttentionWorkspaceBytes(
+            tilingData.singleCoreParams.usedCoreNum));
+    op.Process();
+}
