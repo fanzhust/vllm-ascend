@@ -35,6 +35,7 @@ public:
     using UPDATE_T = T;
     using MM1_OUT_T = float;
     using MM2_OUT_T = float;
+    typename QSFAT::GatherPolicy gather;
     bool NO_AMLA = true;
 
     __aicore__ inline QSFAVectorService(){};
@@ -42,7 +43,7 @@ public:
     __aicore__ inline void ProcessVec2L(const RunInfo &info);
     __aicore__ inline void InitBuffers(TPipe *pipe);
     __aicore__ inline void InitParams(const struct ConstInfo &constInfo,
-                                      const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tilingData);
+                                      const typename QSFAT::TilingData *__restrict tilingData);
     __aicore__ inline void InitMm2ResInt32GmGlobalTensor(GlobalTensor<int32_t> mm2ResInt32Gm);
     __aicore__ inline void InitVec0GlobalTensor(const GlobalTensor<int32_t> &kvValidSizeGm,
                                                 const GlobalTensor<K_ROPE_T> &kvMergeGm,
@@ -252,7 +253,7 @@ private:
     static constexpr T RECIP_OF_LN2 = 1 / LN2;
     static constexpr T SOFTMAX_MIN_NUM = -2e38;
 
-    const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tilingData;
+    const typename QSFAT::TilingData *__restrict tilingData;
 
     uint32_t pingpongFlag = 0U;
     ConstInfo constInfo = {};
@@ -314,8 +315,10 @@ private:
     static constexpr uint32_t preparedRopeDim_ = QSFAT::noRope ? 0U : 64U;
     static constexpr uint32_t combineDim_ = combineBytes_;
     static constexpr uint32_t combineDimAlign_ = QSFAT::noRope ? 544U : 672U;
-    uint32_t rawSlotRows_ = 32;
-    uint32_t mte2SlotElems_ = 32 * combineDimAlign_;
+    static constexpr uint32_t DEFAULT_KV_SLOT_ROWS = 32;
+    static_assert(RESIDENT_KV_ROWS <= DEFAULT_KV_SLOT_ROWS, "resident KV slot exceeds raw slot capacity");
+    uint32_t rawSlotRows_ = DEFAULT_KV_SLOT_ROWS;
+    uint32_t mte2SlotElems_ = DEFAULT_KV_SLOT_ROWS * combineDimAlign_;
     bool vec2Resident_ = false;
     uint32_t workspaceKvPages_ = 0;
     GlobalTensor<K_ROPE_T> workspaceKvGm_;
@@ -393,7 +396,7 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
 template <typename QSFAT>
 __aicore__ inline void
 QSFAVectorService<QSFAT>::InitParams(const struct ConstInfo &constInfo,
-                                     const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tilingData)
+                                     const typename QSFAT::TilingData *__restrict tilingData)
 {
     this->constInfo = constInfo;
     this->tilingData = tilingData;
@@ -1916,7 +1919,24 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                      (lastTopkIdx + 1 < sparseBlockCount_);
     bool useQueryAddresses = false;
     bool useAddressSegments = false;
-    if constexpr (PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE) {
+    if constexpr (QSFAT::customGather) {
+        // HiSparse resolves each packed row before the regular INT8 dequant/NZ pipeline.
+        // Reuse the address cache in the upper 6 KiB of v0ValidSizeUb_ for miss ownership.
+        gather.BeginTile(kvVecRunInfo.bIdx, topkGmBaseOffset / sparseBlockCount_, v0ValidSizeUb_[512]);
+        for (int64_t pos = qsfaS2GmStartOffset; pos < qsfaS2GmLimit; pos += rawSlotRows_) {
+            const uint32_t rows = Min<int64_t>(rawSlotRows_, qsfaS2GmLimit - pos);
+            const uint32_t slot = RawKvSlot(qsfaMergeMte3Idx);
+            WaitFlag<HardEvent::MTE3_MTE2>(slot);
+            qsfaMte2Size += gather.template LoadRows<DEFAULT_KV_SLOT_ROWS>(kvMergUb_[slot * mte2SlotElems_], topkGm_,
+                topkGmBaseOffset, kvVecRunInfo.s2Idx * s2BaseSize_ + pos, rows);
+            CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
+                                       kvVecRunInfo);
+            qsfaMte3Size = qsfaMte2Size;
+            SetFlag<HardEvent::MTE3_MTE2>(slot);
+            ++qsfaMergeMte3Idx;
+        }
+        useQueryAddresses = true;
+    } else if constexpr (PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE) {
         // The cache occupies the unused upper 6KB of v0ValidSizeBuff.
         // Capacity is ADDRESS_RESULT_CAPACITY INT32 row addresses per AIV.
         if (sparseBlockSize_ == 1 && kvCacheBlockShift_ == 7 && s2BaseSize_ == 512 && sparseBlockCount_ > 0 &&
@@ -2124,6 +2144,10 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
     WaitFlag<AscendC::HardEvent::MTE2_V>(0);
     LocalTensor<half> kvTensorAsFp16 = tmpBuff1.template Get<half>();
     LocalTensor<KV_T> srcTensor = kvMergUb_[RawKvSlot(mergeMte3Idx) * mte2SlotElems_];
+    if constexpr (QSFAT::customGather && IsSameType<K_ROPE_T, half>::value) {
+        // The cache always stores BF16 RoPE. Hot writeback consumed the original bytes.
+        gather.ConvertRopeToHalf(srcTensor, inputBuff2.template Get<float>(), dealRow);
+    }
     // packed row is a compile-time constant: rope 64 -> 21 blocks, rope 0 -> 17 blocks
     static constexpr uint32_t ropeDim = (QSFAT::noRope ? 0U : 64U);
     static constexpr uint32_t packedBytes = 512 + ropeDim * sizeof(K_ROPE_T) + 16;

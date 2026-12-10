@@ -56,7 +56,7 @@ using namespace AscendC;
 #else
 #define QSFA_OP_IMPL(templateClass, tilingdataClass, ...)                                         \
     do {                                                                                          \
-        templateClass<QSFAType<__VA_ARGS__>> op;                                                  \
+        templateClass<QSFAArch22Type<QSFAType<__VA_ARGS__>, tilingdataClass>> op;                 \
         GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                     \
         const tilingdataClass *__restrict tiling_data = &tiling_data_in;                          \
         op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable,               \
@@ -176,7 +176,7 @@ __aicore__ inline void DispatchKernelArch22(
     using BaseType = QSFAType<Q, int8_t, Q, FLASH_DECODE, static_cast<QSFA_LAYOUT>(LAYOUT_T),
                               static_cast<QSFA_LAYOUT>(KV_LAYOUT_T), TEMPLATE_MODE, NO_ROPE>;
     using KernelType = typename QSFAAddressTableType<BaseType, ADAPTIVE_ADDRESSES>::type;
-    KvQuantSparseFlashAttentionVllmMla<KernelType> op;
+    KvQuantSparseFlashAttentionVllmMla<QSFAArch22Type<KernelType, KvQuantSparseFlashAttentionVllmTilingDataMla>> op;
     GET_TILING_DATA_WITH_STRUCT(KvQuantSparseFlashAttentionVllmTilingDataMla, tilingData, tiling);
     op.Init(query, key, value, sparseIndices, keyScale, valueScale, blocktable, actualSeqLengthsQuery,
             actualSeqLengthsKV, attentionOut, softmaxMax, softmaxSum, user, &tilingData, tiling, &tPipe);

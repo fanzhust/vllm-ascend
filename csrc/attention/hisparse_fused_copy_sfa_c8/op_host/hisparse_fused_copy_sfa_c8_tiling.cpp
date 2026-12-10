@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -167,7 +168,11 @@ ge::graphStatus TilingHisparseFusedCopySfaC8(gert::TilingContext *context)
     platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     const uint32_t aicCoreNum = platform.GetCoreNumAic();
     const uint32_t aivCoreNum = platform.GetCoreNumAiv();
-    if (aicCoreNum == 0 || aivCoreNum < 2 * aicCoreNum || (aicCoreNum & 1U) != 0) {
+    const bool arch22 = platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND910_93;
+    const uint32_t queryCount = static_cast<uint32_t>(query.GetDim(0));
+    const uint32_t heads = static_cast<uint32_t>(query.GetDim(1));
+    const uint32_t usedCores = arch22 ? std::min(queryCount, aicCoreNum) : aicCoreNum;
+    if (usedCores == 0 || aivCoreNum < 2 * usedCores || (!arch22 && (aicCoreNum & 1U) != 0)) {
         return ge::GRAPH_FAILED;
     }
 
@@ -185,7 +190,7 @@ ge::graphStatus TilingHisparseFusedCopySfaC8(gert::TilingContext *context)
     tilingData.baseParams.set_isActualLenDimsKVNull(0);
     tilingData.baseParams.set_dSizeVInput(hisparse_fused_copy_sfa_c8::PACKED_KV_ROW_BYTES);
     tilingData.baseParams.set_scaleValue(scaleValue);
-    tilingData.singleCoreParams.set_usedCoreNum(aicCoreNum);
+    tilingData.singleCoreParams.set_usedCoreNum(usedCores);
     tilingData.set_sourceWidth(static_cast<uint32_t>(sourceTable.GetDim(1)));
     tilingData.set_residentWidth(static_cast<uint32_t>(residentTable.GetDim(1)));
     tilingData.set_hotWidth(static_cast<uint32_t>(hotTable.GetDim(1)));
@@ -208,12 +213,12 @@ ge::graphStatus TilingHisparseFusedCopySfaC8(gert::TilingContext *context)
     if (workspaceSizes == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() +
-        hisparse_fused_copy_sfa_c8::UserWorkspaceBytes(
-            aicCoreNum, static_cast<uint32_t>(query.GetDim(0)));
-    context->SetBlockDim(aicCoreNum);
+    workspaceSizes[0] = platform.GetLibApiWorkSpaceSize() + (arch22 ?
+        hisparse_fused_copy_sfa_c8::Arch22WorkspaceBytes(usedCores, heads) :
+        hisparse_fused_copy_sfa_c8::UserWorkspaceBytes(usedCores, queryCount));
+    context->SetBlockDim(arch22 ? platform.CalcTschBlockDim(2 * usedCores, usedCores, 2 * usedCores) : usedCores);
     context->SetTilingKey(GET_TPL_TILING_KEY(
-        query.GetDim(1) == hisparse_fused_copy_sfa_c8::MAX_QUERY_HEAD_COUNT));
+        !arch22 && heads == hisparse_fused_copy_sfa_c8::MAX_QUERY_HEAD_COUNT));
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
 }

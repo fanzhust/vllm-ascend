@@ -22,8 +22,12 @@
 #include "hisparse_fused_copy_sfa_c8_template_tiling_key.h"
 #include "hisparse_fused_copy_sfa_c8_copy.h"
 
+#if (__CCE_AICORE__ == 310)
 using HisparseFusedCopySfaC8TilingDataMla = HisparseFusedCopySfaC8TilingData;
 #include "arch35/hisparse_fused_copy_sfa_c8_kernel_mla.h"
+#elif (__CCE_AICORE__ == 220)
+#include "arch22/hisparse_fused_copy_sfa_c8_kernel_mla.h"
+#endif
 
 template<bool SPLIT_HEADS>
 __global__ __aicore__ void hisparse_fused_copy_sfa_c8(
@@ -44,8 +48,13 @@ __global__ __aicore__ void hisparse_fused_copy_sfa_c8(
     if (route.copyAll || route.hasFirstFill) {
         hisparse_fused_copy_sfa_c8::UnionCopy(pipe, hbmKvBytes, dramKvBytes, hotBlockTable,
             sourceBlockTable, copySrcIds, copyDstSlots, copyCounts, isFirstFill, route.copyAll, tilingData);
+#if (__CCE_AICORE__ == 220)
+        // Release the union-copy UB before allocating the arch22 vector-service buffers.
+        pipe.Reset();
+#endif
     }
     using QueryType = typename std::conditional<ORIG_DTYPE_QUERY == DT_BF16, bfloat16_t, half>::type;
+#if (__CCE_AICORE__ == 310)
     using Cube = typename std::conditional<g_coreType == AscendC::AIC,
         BaseApi::QSFAMatmulService<QueryType, fp8_e4m3fn_t, float, QueryType, false, true,
             QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, SPLIT_HEADS>,
@@ -64,4 +73,18 @@ __global__ __aicore__ void hisparse_fused_copy_sfa_c8(
         userWorkspace + hisparse_fused_copy_sfa_c8::AttentionWorkspaceBytes(
             tilingData.singleCoreParams.usedCoreNum));
     op.Process();
+#elif (__CCE_AICORE__ == 220)
+    using namespace hisparse_fused_copy_sfa_c8;
+    const auto params = MakeArch22Tiling(tilingData);
+    using Base = QSFAType<QueryType, int8_t, QueryType, false, QSFA_LAYOUT::TND, QSFA_LAYOUT::PA_BSND, V_TEMPLATE>;
+    KvQuantSparseFlashAttentionVllmMla<QSFAArch22Type<Base, Arch22Tiling, Arch22Gather>> op;
+    if ASCEND_IS_AIV {
+        op.Gather().Init(tilingData, hbmKvBytes, dramKvBytes, sourceBlockTable, residentBlockTable, hotBlockTable,
+            actualSeqLengthsQuery, isFirstFill, topkDstSlots, topkMissCounts, route.copyAll);
+    }
+    op.Init(query, hbmKvBytes, hbmKvBytes, topkSrcIds, nullptr, nullptr, hotBlockTable,
+        actualSeqLengthsQuery, actualSeqLengthsKey, attentionOut, nullptr, nullptr, userWorkspace, &params,
+        tiling, &pipe);
+    op.Process();
+#endif
 }

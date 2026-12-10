@@ -83,6 +83,25 @@ HISPARSE_COPY_SFA_C8_CONTRACT_INLINE uint64_t UserWorkspaceBytes(uint32_t usedCo
         static_cast<uint64_t>(queryCount) * MissPrefetchRowBytes();
 }
 
+// Arch22 vector-template GM layout (one complete query per MIX core).
+constexpr uint32_t ARCH22_S2_TILE = 512;
+HISPARSE_COPY_SFA_C8_CONTRACT_INLINE uint32_t Arch22MatmulRows(uint32_t heads)
+{
+    return (heads + 15U) / 16U * 16U;
+}
+
+HISPARSE_COPY_SFA_C8_CONTRACT_INLINE uint64_t Arch22WorkspaceBytes(uint32_t cores, uint32_t heads)
+{
+    const uint64_t rows = Arch22MatmulRows(heads);
+    // Double-buffered MM1/Vec1 (float, Q) and MM2/Vec2 (both float).
+    const uint64_t intermediates = 2 * rows * (ARCH22_S2_TILE * (sizeof(float) + QUERY_ELEMENT_BYTES) +
+        QUERY_DIM * 2 * sizeof(float));
+    // Four gathered KV tiles, plus one valid-count region per AIV and tile.
+    const uint64_t merged = 4ULL * ARCH22_S2_TILE * QUERY_DIM * QUERY_ELEMENT_BYTES;
+    const uint64_t validCounts = 4ULL * 2 * 128 * sizeof(int32_t);
+    return cores * (intermediates + merged + validCounts);
+}
+
 HISPARSE_COPY_SFA_C8_CONTRACT_INLINE bool IsSupportedHeadCount(uint32_t heads)
 {
     return heads >= MIN_QUERY_HEAD_COUNT && heads <= MAX_QUERY_HEAD_COUNT &&

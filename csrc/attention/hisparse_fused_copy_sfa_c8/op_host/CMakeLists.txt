@@ -11,6 +11,8 @@
 add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)
+    set(hisparse_fused_copy_sfa_c8_depends attention/kv_quant_sparse_flash_attention_vllm CACHE INTERNAL
+        "Arch22 INT8 attention kernel headers")
     target_sources(op_host_aclnn PRIVATE
         hisparse_fused_copy_sfa_c8_def.cpp
     )

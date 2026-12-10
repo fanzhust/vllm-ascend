@@ -64,6 +64,15 @@ struct QSFAType {
     static constexpr bool pageAttention = (KV_LAYOUT_T == QSFA_LAYOUT::PA_BSND);
 };
 
+// Select the owning operator's tiling type and optional packed-row gather at compile time.
+struct QSFAPagedGather {};
+template <typename Base, typename Tiling, typename Gather = QSFAPagedGather>
+struct QSFAArch22Type : Base {
+    using TilingData = Tiling;
+    using GatherPolicy = Gather;
+    static constexpr bool customGather = !IsSameType<Gather, QSFAPagedGather>::value;
+};
+
 // Internal specialization only; public template keys and small-table types stay unchanged.
 template <typename BaseType>
 struct QSFAAdaptiveAddressType : BaseType {

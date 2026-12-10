@@ -1,6 +1,6 @@
-# A5 HiSparse C8 CopySFA
+# A3 / A5 HiSparse C8 CopySFA
 
-`torch.ops._C_ascend.npu_hisparse_fused_copy_sfa_c8` 在一次 A5 MIX kernel 调用内执行 HiSparse KV 搬运和稀疏注意力。LIM 提供 TopK 和搬运计划。算子原地更新 Hot KV 和调用方预分配的 `attention_out`，返回 `None`。
+`torch.ops._C_ascend.npu_hisparse_fused_copy_sfa_c8` 在一次 MIX kernel 调用内执行 HiSparse KV 搬运和稀疏注意力。LIM 提供 TopK 和搬运计划。算子原地更新 Hot KV 和调用方预分配的 `attention_out`，返回 `None`。
 
 ## Torch 接口
 
@@ -29,7 +29,7 @@ torch.ops._C_ascend.npu_hisparse_fused_copy_sfa_c8(
 | 参数 | 类型和形状 | 含义 |
 | --- | --- | --- |
 | `query`, `attention_out` | BF16 / FP16，分别为 `[T,H,576]` 和 `[T,H,512]` | Query 按 512 维 NoPE、64 维 RoPE 拼接。输出与 Query 使用相同 dtype。H 支持 8、16、32、64、128。 |
-| `hbm_kv_bytes`, `dram_kv_bytes` | INT8 字节视图 `[blocks,128,1,656]` | 每行由 512 字节 E4M3FN latent、128 字节 BF16 RoPE、16 字节 FP32 scales 组成。FP16 Query 会将 RoPE 转为 FP16。HBM 的 Resident 和 Hot 表使用同一个物理页编号空间。 |
+| `hbm_kv_bytes`, `dram_kv_bytes` | INT8 字节视图 `[blocks,128,1,656]` | 每行由 512 字节 latent（A3 为有符号 INT8，A5 为 E4M3FN）、128 字节 BF16 RoPE、16 字节 FP32 scales 组成。FP16 Query 会将 RoPE 转为 FP16。HBM 的 Resident 和 Hot 表使用同一个物理页编号空间。 |
 | `source_block_table`, `resident_block_table` | INT32 `[B,blocks]` | 逻辑序列块分别映射到 DRAM Source 和 HBM Resident。0 为 null page，负数也视为无效。 |
 | `hot_block_table` | INT32 `[B,blocks]` | Hot 逻辑槽位所在块映射到 HBM 页。负数视为无效，物理页号 0 可用。 |
 | `actual_seq_lengths_query`, `actual_seq_lengths_key` | INT32 `[B]` | TND 累计 Query 结束位置严格递增，最后一项为 T，每请求 1～4 路 Query。Key 长度为包含 MTP 新增 token 的原始长度。 |
@@ -49,6 +49,13 @@ torch.ops._C_ascend.npu_hisparse_fused_copy_sfa_c8(
 
 ## 构建和测试
 
-从 `csrc` 运行 `bash build.sh --pkg --soc=ascend950 --ops=hisparse_fused_copy_sfa_c8`。该算子也在 Ascend 950 的默认自定义算子列表中。
+A3 和 A5 的默认自定义算子包均包含此算子。单独编译 ACLNN 时，可在 `csrc` 下按目标设备运行：
 
-安装自定义算子包和 Torch 扩展后，在 A5 上运行 `pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_hisparse_fused_copy_sfa_c8.py`。测试用独立 CPU 参考检查 SFA，逐字节校验 HBM Cache，同时覆盖 512/513 阈值、混合首填与稳态、短 TopK、空行、非连续页及 ACLGraph 回放切换。
+```bash
+# A3
+bash build.sh --pkg --soc=ascend910_93 --ops=hisparse_fused_copy_sfa_c8
+# A5
+bash build.sh --pkg --soc=ascend950 --ops=hisparse_fused_copy_sfa_c8
+```
+
+安装自定义算子包和 Torch 扩展后，在 A3 或 A5 上运行 `pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_hisparse_fused_copy_sfa_c8.py`。测试用独立 CPU 参考检查 SFA，逐字节校验 HBM Cache，同时覆盖 512/513 阈值、混合首填与稳态、短 TopK、空行、非连续页及 ACLGraph 回放切换。

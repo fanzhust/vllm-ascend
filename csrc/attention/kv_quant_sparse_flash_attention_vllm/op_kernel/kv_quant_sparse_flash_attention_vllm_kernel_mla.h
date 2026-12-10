@@ -72,9 +72,10 @@ public:
                                 __gm__ uint8_t *actualSeqLengthsQ, __gm__ uint8_t *actualSeqLengths,
                                 __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax,
                                 __gm__ uint8_t *softmaxSum, __gm__ uint8_t *workspace,
-                                const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
+                                const typename QSFAT::TilingData *__restrict tiling,
 				                __gm__ uint8_t *gmTiling, TPipe *tPipe);
 
+    __aicore__ inline typename QSFAT::GatherPolicy &Gather() { return vectorService.gather; }
     __aicore__ inline void Process();
 
 private:
@@ -109,7 +110,7 @@ private:
 
     static constexpr uint32_t dbWorkspaceRatio = PRELOAD_NUM;
 
-    const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tilingData = nullptr;
+    const typename QSFAT::TilingData *__restrict tilingData = nullptr;
 
     TPipe *pipe = nullptr;
 
@@ -578,7 +579,7 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
     __gm__ uint8_t* valueScale, __gm__ uint8_t *blockTable, __gm__ uint8_t *actualSeqLengthsQ,
     __gm__ uint8_t *actualSeqLengths, __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax,
     __gm__ uint8_t *softmaxSum, __gm__ uint8_t *workspace,
-    const KvQuantSparseFlashAttentionVllmTilingDataMla *__restrict tiling,
+    const typename QSFAT::TilingData *__restrict tiling,
     __gm__ uint8_t *gmTiling, TPipe *tPipe)
 {
     if ASCEND_IS_AIC {

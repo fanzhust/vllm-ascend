@@ -181,6 +181,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "fused_lightning_indexer_manage"
         "fused_quant_lightning_indexer_manage"
         "fused_scatter_copy_sparse_flash_attention"
+        "hisparse_fused_copy_sfa_c8"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
