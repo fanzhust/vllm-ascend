@@ -40,7 +40,7 @@ public:
     static constexpr uint32_t BUFFER_SIZE_BYTE_32B = hisparse_fused_copy_sfa_c8::DATA_BLOCK_BYTES;
     /* =================编译期常量的基本块信息================= */
     static constexpr uint32_t s1BaseSize = hisparse_fused_copy_sfa_c8::QUERY_TILE_SIZE;
-    static constexpr uint32_t s2BaseSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    static constexpr uint32_t s2BaseSize = hisparse_fused_copy_sfa_c8::A5_S2_TILE;
     static constexpr uint32_t vec1Srcstride = (s1BaseSize >> 1) + 1;
     static constexpr uint32_t dVTemplateType = hisparse_fused_copy_sfa_c8::ATTENTION_OUTPUT_DIM;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
@@ -245,14 +245,14 @@ TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline int64_t QSFAVectorService<TEMPLATE_ARGS>::SourceOffset(int32_t token)
 {
     return hisparse_fused_copy_sfa_c8::RowOffsetInRequest(sourceTableGm, copyTiling->sourceWidth,
-        copyTiling->dramPhysicalBlocks, sourceTableRow, copyTiling->dramPageStride, token);
+        copyTiling->dramPhysicalBlocks, sourceTableRow, copyTiling->dramPageStride, token, *copyTiling);
 }
 
 TEMPLATES_DEF_NO_DEFAULT
 __aicore__ inline int64_t QSFAVectorService<TEMPLATE_ARGS>::HotOffset(int32_t slot)
 {
     return hisparse_fused_copy_sfa_c8::RowOffsetInRequest(hotTableGm, copyTiling->hotWidth,
-        copyTiling->hbmPhysicalBlocks, hotTableRow, copyTiling->hbmPageStride, slot, true);
+        copyTiling->hbmPhysicalBlocks, hotTableRow, copyTiling->hbmPageStride, slot, *copyTiling, true);
 }
 
 TEMPLATES_DEF_NO_DEFAULT
@@ -261,7 +261,7 @@ __aicore__ inline int64_t QSFAVectorService<TEMPLATE_ARGS>::AttentionOffset(uint
     const auto source = sourcesGm.GetValue(queryRow + index);
     const auto resident = hisparse_fused_copy_sfa_c8::RowOffsetInRequest(residentTableGm,
         copyTiling->residentWidth, copyTiling->hbmPhysicalBlocks, residentTableRow,
-        copyTiling->hbmPageStride, source);
+        copyTiling->hbmPageStride, source, *copyTiling);
     return resident >= 0 ? resident : HotOffset(dstSlotsGm.GetValue(queryRow + index));
 }
 
@@ -339,9 +339,9 @@ __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T
     uint32_t blockStride = hisparse_fused_copy_sfa_c8::SOURCE_GATHER_ROWS + 1; // +1 to solve bank conflict
     uint32_t repeatStride = 1;
     const uint32_t nopeDim = hisparse_fused_copy_sfa_c8::ATTENTION_OUTPUT_DIM;
-    const uint32_t kvNumPerLoop = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    const uint32_t kvNumPerLoop = hisparse_fused_copy_sfa_c8::A5_S2_TILE;
     const uint32_t scaleNumPerLoop = 1;
-    const uint32_t tileSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    const uint32_t tileSize = hisparse_fused_copy_sfa_c8::C8_QUANT_GROUP_SIZE;
     static constexpr bool isKvInt8 = (IsSameType<KV_T, int8_t>::value);
     // tilesize is 128, deal 128 b8 kv, deal 1 fp32 scale
     for (uint16_t j = 0; j < (nopeDim / kvNumPerLoop); j++) {
@@ -758,11 +758,12 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitOutputSingleCore(Co
     }
 
     if (coreNum != 0) {
-        uint64_t singleCoreSize = (totalOutputSize + (CV_RATIO * coreNum) - 1) / (CV_RATIO * coreNum);
-        uint64_t tailSize = totalOutputSize - constInfo.aivIdx * singleCoreSize;
-        uint64_t singleInitOutputSize = tailSize < singleCoreSize ? tailSize : singleCoreSize;
-        if (constInfo.aivIdx * singleCoreSize < totalOutputSize && singleInitOutputSize > 0) {
-            matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[constInfo.aivIdx * singleCoreSize], singleInitOutputSize, 0);
+        constexpr uint64_t align = hisparse_fused_copy_sfa_c8::DATA_BLOCK_BYTES / sizeof(OUTPUT_T);
+        const uint64_t lanes = CV_RATIO * coreNum;
+        const uint64_t perCore = (totalOutputSize + lanes * align - 1) / (lanes * align) * align;
+        const uint64_t start = constInfo.aivIdx * perCore;
+        if (start < totalOutputSize) {
+            matmul::InitOutput<OUTPUT_T>(this->attentionOutGm[start], Min(perCore, totalOutputSize - start), 0);
         }
     }
     SyncAll();
@@ -845,10 +846,9 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
     sharedParams.softmaxScale = sparseAttnSharedkvBaseParams.scaleValue;
     sharedParams.dSize = hisparse_fused_copy_sfa_c8::QUERY_DIM;
     sharedParams.dSizeVInput = sparseAttnSharedkvBaseParams.dSizeVInput;
-    sharedParams.tileSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    sharedParams.tileSize = hisparse_fused_copy_sfa_c8::C8_QUANT_GROUP_SIZE;
     sharedParams.usedCoreNum = this->tilingData->singleCoreParams.usedCoreNum;
     if constexpr (isPa) {
-        sharedParams.oriBlockSize = sparseAttnSharedkvBaseParams.blockSize;
         sharedParams.oriMaxBlockNumPerBatch = sparseAttnSharedkvBaseParams.maxBlockNumPerBatch;
     }
 

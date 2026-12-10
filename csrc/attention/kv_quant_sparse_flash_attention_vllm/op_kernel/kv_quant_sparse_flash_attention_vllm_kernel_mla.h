@@ -599,6 +599,9 @@ __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::Init(__gm__ ui
 
     // 初始化计算参数
     InitCalcParamsEach();
+    if constexpr (QSFAT::customGather) {
+        if (aiCoreIdx >= usedCoreNum) return;
+    }
     keyPtr = key;
     valuePtr = value;
     pipe = tPipe;
@@ -725,6 +728,12 @@ __aicore__ inline uint32_t KvQuantSparseFlashAttentionVllmMla<QSFAT>::SelectPrep
 
 template <typename QSFAT> __aicore__ inline void KvQuantSparseFlashAttentionVllmMla<QSFAT>::InitCalcParamsEach()
 {
+    if constexpr (QSFAT::customGather) {
+        // CopySFA provides a dense active TND prefix, with one whole query per task.
+        stripedTaskCount_ = constInfo.qSeqSize;
+        usedCoreNum = Min(usedCoreNum, constInfo.qSeqSize);
+        return;
+    }
     // 计算总的基本块
     uint32_t totalBaseNum = 0;
     uint32_t s1GBaseSize = constInfo.gSize;

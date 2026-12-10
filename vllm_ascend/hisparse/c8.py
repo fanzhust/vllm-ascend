@@ -41,16 +41,17 @@ def pack_c8_components(nope: torch.Tensor, rope: torch.Tensor, scales: torch.Ten
 
 
 def c8_mapped_source_view(cache: torch.Tensor, mapping: "MappedHostTensor") -> torch.Tensor:
-    """Expose a mapped Host cache as the device-readable source for CopySFA."""
-    page_layout = (_COPY_SFA_PAGE_ROWS, 1, C8_ROW_BYTES)
-    if cache.ndim == 2:
-        if cache.shape[1] != C8_ROW_BYTES or cache.shape[0] % _COPY_SFA_PAGE_ROWS:
-            raise ValueError("HiSparse C8 Host rows must form complete 128-token pages")
-    elif cache.ndim == 3:
-        if cache.shape[1:] != (_COPY_SFA_PAGE_ROWS, C8_ROW_BYTES):
-            raise ValueError("HiSparse C8 Host pages must use 128 tokens and 656 bytes per row")
-    elif cache.ndim != 4 or cache.shape[1:] != page_layout:
-        raise ValueError("HiSparse C8 Host KV must use 128-token packed pages")
+    """Alias paged Host KV. Flat Host rows use the default 128-token page layout."""
+    if cache.ndim not in (2, 3, 4) or cache.shape[-1] != C8_ROW_BYTES:
+        raise ValueError("HiSparse C8 Host KV must use packed 656-byte rows")
+    block_size = _COPY_SFA_PAGE_ROWS if cache.ndim == 2 else cache.shape[1]
+    if not (1 <= block_size <= 4096 and block_size & (block_size - 1) == 0):
+        raise ValueError("HiSparse C8 Host KV block size must be a power of two in [1, 4096]")
+    if cache.ndim == 2 and cache.shape[0] % block_size:
+        raise ValueError("HiSparse C8 Host rows must form complete pages")
+    if cache.ndim == 4 and cache.shape[2] != 1:
+        raise ValueError("HiSparse C8 Host KV requires one KV head")
+    page_layout = (block_size, 1, C8_ROW_BYTES)
     if cache.dtype not in (torch.int8, torch.uint8, torch.float8_e4m3fn):
         raise ValueError("HiSparse C8 Host cache must use byte storage")
     address = mapping.address_of(cache)

@@ -149,7 +149,7 @@ __aicore__ inline void HisparseFusedCopySfaC8Mla<CubeBlockType, VecBlockType>::I
     }
 
     constInfo.s1BaseSize = hisparse_fused_copy_sfa_c8::QUERY_TILE_SIZE;
-    constInfo.s2BaseSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    constInfo.s2BaseSize = hisparse_fused_copy_sfa_c8::A5_S2_TILE;
 
     this->pipe = tPipe;
     attentionSources.SetGlobalBuffer((__gm__ int32_t *)srcIds);
@@ -187,12 +187,12 @@ __aicore__ inline void HisparseFusedCopySfaC8Mla<CubeBlockType, VecBlockType>::I
 {
     const uint32_t cores = GetBlockNum() / (IS_SPLIT_G ? 2 : 1);
     const uint32_t lane = aicIdx / (IS_SPLIT_G ? 2 : 1);
-    const uint32_t total = actualSeqQlenAddr[constInfo.bSize - 1];
+    const uint32_t total = constInfo.s1Size;
     const uint32_t perCore = (total + cores - 1) / cores;
     usedCoreNum = ((total + perCore - 1) / perCore) * (IS_SPLIT_G ? 2 : 1);
     maxS2LoopCnt = perCore * ((constInfo.sparseBlockCount +
-        hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE - 1) /
-        hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE);
+        hisparse_fused_copy_sfa_c8::A5_S2_TILE - 1) /
+        hisparse_fused_copy_sfa_c8::A5_S2_TILE);
     if (lane * perCore >= total) return;
     const uint32_t first = lane * perCore;
     const uint32_t last = Min(total, first + perCore) - 1;
@@ -204,6 +204,7 @@ __aicore__ inline void HisparseFusedCopySfaC8Mla<CubeBlockType, VecBlockType>::I
         }
         if (last >= previous && last < end) {
             constInfo.bN2End = b; constInfo.gS1End = last - previous;
+            break;
         }
         previous = end;
     }
@@ -390,7 +391,6 @@ __aicore__ inline void HisparseFusedCopySfaC8Mla<CubeBlockType, VecBlockType>::C
     }
 
     if ASCEND_IS_AIV {
-        constInfo.oriBlockSize = sharedParams.oriBlockSize;
         constInfo.softmaxScale = sharedParams.softmaxScale;
         constInfo.oriMaxBlockNumPerBatch = sharedParams.oriMaxBlockNumPerBatch;
     }
@@ -502,8 +502,8 @@ __aicore__ inline void HisparseFusedCopySfaC8Mla<CubeBlockType, VecBlockType>::P
                     const uint32_t valid = ValidTopK(runParam.boIdx, runParam.s1oIdx);
                     runParam.s2LineStartIdx = 0;
                     runParam.s2LineEndIdx = valid;
-                    runParam.kvLoopEndIdx = (valid + hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE - 1) /
-                        hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+                    runParam.kvLoopEndIdx = (valid + hisparse_fused_copy_sfa_c8::A5_S2_TILE - 1) /
+                        hisparse_fused_copy_sfa_c8::A5_S2_TILE;
                     runParam.s2LoopEndIdx = runParam.kvLoopEndIdx;
                     s2NoNeedCalc = valid == 0;
                 }

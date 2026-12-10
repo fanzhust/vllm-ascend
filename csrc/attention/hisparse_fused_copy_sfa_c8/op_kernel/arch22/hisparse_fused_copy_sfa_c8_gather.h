@@ -75,7 +75,7 @@ public:
             destinations[loaded] = -1;
             if (index < misses_) {
                 const int64_t offset = RowOffsetInRequest(source_, td_->sourceWidth, td_->dramPhysicalBlocks,
-                    batch_ * td_->sourceTableStride, td_->dramPageStride, token);
+                    batch_ * td_->sourceTableStride, td_->dramPageStride, token, *td_);
                 ASSERT(offset >= 0);
                 DataCopyPad(dst, dram_[offset], copy, pad);
                 const int32_t slot = slots_.GetValue(rowBase + index);
@@ -86,7 +86,7 @@ public:
                 }
             } else {
                 int64_t offset = RowOffsetInRequest(resident_, td_->residentWidth, td_->hbmPhysicalBlocks,
-                    batch_ * td_->residentTableStride, td_->hbmPageStride, token);
+                    batch_ * td_->residentTableStride, td_->hbmPageStride, token, *td_);
                 if (offset < 0) offset = HotOffset(slots_.GetValue(rowBase + index));
                 DataCopyPad(dst, hbm_[offset], copy, pad);
             }
@@ -125,7 +125,7 @@ private:
     __aicore__ inline int64_t HotOffset(int32_t slot)
     {
         const int64_t offset = RowOffsetInRequest(hot_, td_->hotWidth, td_->hbmPhysicalBlocks,
-            batch_ * td_->hotTableStride, td_->hbmPageStride, slot, true);
+            batch_ * td_->hotTableStride, td_->hbmPageStride, slot, *td_, true);
         ASSERT(offset >= 0);
         return offset;
     }

@@ -56,9 +56,9 @@ class QSFAMatmulService {
 public:
     /* =================编译期常量的基本块信息================= */
     static constexpr uint32_t s1BaseSize = hisparse_fused_copy_sfa_c8::QUERY_TILE_SIZE;
-    static constexpr uint32_t s2BaseSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    static constexpr uint32_t s2BaseSize = hisparse_fused_copy_sfa_c8::A5_S2_TILE;
     static constexpr uint32_t dBaseSize = hisparse_fused_copy_sfa_c8::QUERY_DIM;
-    static constexpr uint32_t dBaseMatmulSize = hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE;
+    static constexpr uint32_t dBaseMatmulSize = hisparse_fused_copy_sfa_c8::A5_S2_TILE;
 
     __aicore__ inline QSFAMatmulService() {};
     __aicore__ inline void InitCubeBlock(TPipe *pipe, BufferManager<BufferType::L1> *qsfaL1BufferManagerPtr,

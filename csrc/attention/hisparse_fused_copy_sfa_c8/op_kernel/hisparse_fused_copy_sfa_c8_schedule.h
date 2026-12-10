@@ -26,7 +26,7 @@ namespace hisparse_fused_copy_sfa_c8 {
 constexpr int32_t UNION_COPY_THRESHOLD = static_cast<int32_t>(FUSED_MISS_CAPACITY);
 constexpr uint32_t GATHER_REGION_SIZE = FUSED_MISS_CAPACITY;
 constexpr uint32_t GATHER_REGION_COUNT = TOPK_CAPACITY / GATHER_REGION_SIZE;
-constexpr uint32_t GATHER_TILES_PER_REGION = GATHER_REGION_SIZE / CACHE_BLOCK_SIZE;
+constexpr uint32_t GATHER_TILES_PER_REGION = GATHER_REGION_SIZE / A5_S2_TILE;
 constexpr uint32_t GATHER_BATCH_PERIOD = 3;
 constexpr uint32_t SOURCE_GATHER_ROWS = 16;
 constexpr uint32_t SOURCE_GATHER_BUFFER_COUNT = 2;
@@ -37,19 +37,19 @@ constexpr uint32_t OWNER_BITMAP_WORD_COUNT =
 constexpr uint32_t OWNER_SLOT_CAPACITY = OWNER_BITMAP_WORD_COUNT * BITMAP_WORD_BITS;
 constexpr uint32_t NORMAL_AIV_SLICE_WIDTH = 64;
 constexpr uint32_t SPLIT_HEAD_AIV_SLICE_WIDTH = 32;
-constexpr uint32_t NORMAL_AIV_PARTITION_COUNT = CACHE_BLOCK_SIZE / NORMAL_AIV_SLICE_WIDTH;
-constexpr uint32_t SPLIT_HEAD_AIV_PARTITION_COUNT = CACHE_BLOCK_SIZE / SPLIT_HEAD_AIV_SLICE_WIDTH;
+constexpr uint32_t NORMAL_AIV_PARTITION_COUNT = A5_S2_TILE / NORMAL_AIV_SLICE_WIDTH;
+constexpr uint32_t SPLIT_HEAD_AIV_PARTITION_COUNT = A5_S2_TILE / SPLIT_HEAD_AIV_SLICE_WIDTH;
 constexpr uint16_t MISS_WRITEBACK_PAIR_ROWS = 2;
 
 static_assert(TOPK_CAPACITY % GATHER_REGION_SIZE == 0,
     "TopK rows must contain complete gather regions");
-static_assert(GATHER_REGION_SIZE % CACHE_BLOCK_SIZE == 0,
+static_assert(GATHER_REGION_SIZE % A5_S2_TILE == 0,
     "gather regions must contain complete S2 tiles");
 static_assert(GATHER_BATCH_PERIOD <= GATHER_REGION_COUNT,
     "batch rotation must select a valid gather region");
-static_assert(NORMAL_AIV_SLICE_WIDTH * NORMAL_AIV_PARTITION_COUNT == CACHE_BLOCK_SIZE,
+static_assert(NORMAL_AIV_SLICE_WIDTH * NORMAL_AIV_PARTITION_COUNT == A5_S2_TILE,
     "normal head scheduling must split an S2 tile across two AIVs");
-static_assert(SPLIT_HEAD_AIV_SLICE_WIDTH * SPLIT_HEAD_AIV_PARTITION_COUNT == CACHE_BLOCK_SIZE,
+static_assert(SPLIT_HEAD_AIV_SLICE_WIDTH * SPLIT_HEAD_AIV_PARTITION_COUNT == A5_S2_TILE,
     "split-head scheduling must split an S2 tile across four AIVs");
 static_assert(SOURCE_GATHER_BUFFER_COUNT == 2,
     "source gather uses xor to rotate two writeback buffers");
@@ -116,7 +116,7 @@ HISPARSE_COPY_SFA_C8_SCHEDULE_INLINE bool OwnsMissIndex(uint32_t index, uint32_t
 {
     const uint32_t width = splitHeads ? SPLIT_HEAD_AIV_SLICE_WIDTH : NORMAL_AIV_SLICE_WIDTH;
     const uint32_t partitions = splitHeads ? SPLIT_HEAD_AIV_PARTITION_COUNT : NORMAL_AIV_PARTITION_COUNT;
-    return (index % CACHE_BLOCK_SIZE) / width == aiv % partitions;
+    return (index % A5_S2_TILE) / width == aiv % partitions;
 }
 } // namespace hisparse_fused_copy_sfa_c8
 #undef HISPARSE_COPY_SFA_C8_SCHEDULE_INLINE

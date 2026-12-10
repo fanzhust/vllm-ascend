@@ -42,18 +42,20 @@ inline void npu_hisparse_fused_copy_sfa_c8(
   const int64_t batch = actual_seq_lengths_query.numel();
   const int64_t rows = query.size(0);
   TORCH_CHECK(actual_seq_lengths_query.dim() == 1 && batch > 0 && batch <= INT32_MAX / MAX_QUERY_COUNT &&
-                  rows >= batch && rows <= batch * MAX_QUERY_COUNT,
-              "actual_seq_lengths_query must be [B] with B <= T <= 4B.");
+                  rows <= batch * MAX_QUERY_COUNT,
+              "actual_seq_lengths_query must be [B] with 0 < T <= 16B.");
 
   for (const auto* cache : {static_cast<const at::Tensor*>(&hbm_kv_bytes), &dram_kv_bytes}) {
     TORCH_CHECK(cache->device() == device && cache->scalar_type() == at::kChar &&
                     cache->dim() == 4 && cache->size(0) > 0 && cache->size(0) <= UINT32_MAX &&
-                    cache->size(1) == CACHE_BLOCK_SIZE && cache->size(2) == KV_HEAD_COUNT &&
+                    IsSupportedKvBlockSize(cache->size(1)) && cache->size(2) == KV_HEAD_COUNT &&
                     cache->size(3) == PACKED_KV_ROW_BYTES && cache->stride(3) == 1 &&
-                    cache->stride(1) == PACKED_KV_ROW_BYTES && cache->stride(0) >= static_cast<int64_t>(DENSE_PAGE_BYTES),
-                "KV caches must be int8 [blocks, 128, 1, 656] with dense rows on the query NPU. "
+                    cache->stride(1) == PACKED_KV_ROW_BYTES && cache->stride(0) >= DensePageBytes(cache->size(1)),
+                "KV caches must be int8 [blocks, block_size, 1, 656] with dense rows on the query NPU. "
                 "For mapped Host KV, pass its device-address view.");
   }
+  TORCH_CHECK(hbm_kv_bytes.size(1) == dram_kv_bytes.size(1),
+              "HBM and DRAM KV must have the same block_size.");
   for (const auto* table : {&source_block_table, &resident_block_table, &hot_block_table}) {
     TORCH_CHECK(table->device() == device && table->scalar_type() == at::kInt &&
                     table->dim() == 2 && table->size(0) == batch &&

@@ -27,8 +27,9 @@
 namespace hisparse_fused_copy_sfa_c8 {
 constexpr uint32_t TOPK_CAPACITY = 2048;
 constexpr uint32_t COPY_CAPACITY = 32768;
-constexpr uint32_t MAX_QUERY_COUNT = 4;
-constexpr uint32_t CACHE_BLOCK_SIZE = 128;
+constexpr uint32_t MAX_QUERY_COUNT = 16;
+constexpr int64_t MAX_KV_BLOCK_SIZE = 4096;
+constexpr uint32_t A5_S2_TILE = 128;
 constexpr uint32_t QUERY_TILE_SIZE = 64;
 constexpr uint32_t KV_HEAD_COUNT = 1;
 constexpr uint32_t PACKED_KV_ROW_BYTES = 656;
@@ -47,7 +48,23 @@ constexpr uint32_t MIN_QUERY_HEAD_COUNT = 8;
 constexpr uint32_t MAX_QUERY_HEAD_COUNT = 128;
 constexpr uint32_t SPLIT_HEAD_PARTITION_SIZE = MAX_QUERY_HEAD_COUNT / 2;
 constexpr int32_t NULL_BLOCK_ID = 0;
-constexpr uint64_t DENSE_PAGE_BYTES = CACHE_BLOCK_SIZE * PACKED_KV_ROW_BYTES;
+static_assert(MAX_QUERY_COUNT * TOPK_CAPACITY <= COPY_CAPACITY,
+    "the copy list must support a full request TopK union");
+
+HISPARSE_COPY_SFA_C8_CONTRACT_INLINE bool IsSupportedKvBlockSize(int64_t rows)
+{
+    return rows > 0 && rows <= MAX_KV_BLOCK_SIZE && (rows & (rows - 1)) == 0;
+}
+
+HISPARSE_COPY_SFA_C8_CONTRACT_INLINE int64_t DensePageBytes(int64_t rows)
+{
+    return rows * PACKED_KV_ROW_BYTES;
+}
+
+HISPARSE_COPY_SFA_C8_CONTRACT_INLINE bool IsQueryPadding(int32_t previous, int32_t end)
+{
+    return end == 0 || end == previous;
+}
 
 static_assert(QUERY_DIM == ATTENTION_OUTPUT_DIM + ROPE_DIM,
     "query dimension must contain the latent and RoPE dimensions");
@@ -64,7 +81,7 @@ static_assert(FUSED_MISS_CAPACITY <= TOPK_CAPACITY,
 HISPARSE_COPY_SFA_C8_CONTRACT_INLINE uint64_t AttentionWorkspaceBytes(uint32_t usedCoreCount)
 {
     return static_cast<uint64_t>(usedCoreCount) * ATTENTION_PIPELINE_STAGE_COUNT *
-        CACHE_BLOCK_SIZE * QUERY_DIM * QUERY_ELEMENT_BYTES;
+        A5_S2_TILE * QUERY_DIM * QUERY_ELEMENT_BYTES;
 }
 
 HISPARSE_COPY_SFA_C8_CONTRACT_INLINE uint64_t MissPrefetchRowBytes()
@@ -122,12 +139,12 @@ HISPARSE_COPY_SFA_C8_CONTRACT_INLINE bool UsesCopyList(bool copyAll, int32_t fir
 }
 
 HISPARSE_COPY_SFA_C8_CONTRACT_INLINE int64_t PackedRowOffset(
-    int32_t block, uint32_t blocks, uint64_t pageStride, int32_t token, bool allowBlockZero)
+    int32_t block, uint32_t blocks, uint64_t pageStride, uint32_t rowInPage, bool allowBlockZero)
 {
     if (block < 0 || (!allowBlockZero && block == NULL_BLOCK_ID) ||
-        static_cast<uint32_t>(block) >= blocks || token < 0) return -1;
+        static_cast<uint32_t>(block) >= blocks) return -1;
     return static_cast<int64_t>(block * pageStride +
-        (token % CACHE_BLOCK_SIZE) * PACKED_KV_ROW_BYTES);
+        rowInPage * PACKED_KV_ROW_BYTES);
 }
 } // namespace hisparse_fused_copy_sfa_c8
 

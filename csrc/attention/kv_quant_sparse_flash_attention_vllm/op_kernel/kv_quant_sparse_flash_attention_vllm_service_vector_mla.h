@@ -353,7 +353,8 @@ template <typename QSFAT> __aicore__ inline void QSFAVectorService<QSFAT>::InitB
     if constexpr (TEMPLATE_MODE == V_TEMPLATE && PAGE_ATTENTION && LAYOUT_T == QSFA_LAYOUT::TND &&
                   !QSFAT::noRope && !QSFAT::adaptiveAddresses && !FLASH_DECODE) {
         vec2Resident_ = workspaceKvPages_ == 0 && constInfo.mBaseSize == 64 && constInfo.headDim == 512 &&
-            constInfo.sparseBlockSize == 1 && constInfo.kvCacheBlockSize == 128 && constInfo.s2BaseSize == 512;
+            constInfo.sparseBlockSize == 1 && (QSFAT::customGather || constInfo.kvCacheBlockSize == 128) &&
+            constInfo.s2BaseSize == 512;
     }
     if (vec2Resident_) {
         rawSlotRows_ = RESIDENT_KV_ROWS;

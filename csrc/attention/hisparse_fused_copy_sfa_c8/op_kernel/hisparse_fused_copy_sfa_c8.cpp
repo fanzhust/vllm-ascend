@@ -40,11 +40,17 @@ __global__ __aicore__ void hisparse_fused_copy_sfa_c8(
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     (void)hbmKvAlias;
-    GET_TILING_DATA_WITH_STRUCT(HisparseFusedCopySfaC8TilingData, tilingData, tiling);
+    GET_TILING_DATA_WITH_STRUCT(HisparseFusedCopySfaC8TilingData, capacityTiling, tiling);
+    auto tilingData = capacityTiling;
     AscendC::TPipe pipe;
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     const auto route = hisparse_fused_copy_sfa_c8::GetCopyRoute(
         copyCounts, isFirstFill, topkMissCounts, actualSeqLengthsQuery, actualSeqLengthsKey, tilingData);
+    if (route.activeRequests == 0) return;
+    // Keep the launch geometry and workspace from capacity tiling. Restrict both
+    // the copy pass and the attention schedulers to the current replay's prefix.
+    tilingData.baseParams.batchSize = route.activeRequests;
+    tilingData.baseParams.qSeqSize = route.activeQueries;
     if (route.copyAll || route.hasFirstFill) {
         hisparse_fused_copy_sfa_c8::UnionCopy(pipe, hbmKvBytes, dramKvBytes, hotBlockTable,
             sourceBlockTable, copySrcIds, copyDstSlots, copyCounts, isFirstFill, route.copyAll, tilingData);

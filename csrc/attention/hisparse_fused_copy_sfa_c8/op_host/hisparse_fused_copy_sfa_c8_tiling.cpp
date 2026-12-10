@@ -99,7 +99,7 @@ ge::graphStatus CheckParameters(gert::TilingContext *context)
     const int64_t queryCount = query.GetDim(0);
     if (queryCount <= 0 || query.GetDim(2) != hisparse_fused_copy_sfa_c8::QUERY_DIM ||
         !IsSupportedHeadCount(query.GetDim(1)) ||
-        batchSize > INT32_MAX / hisparse_fused_copy_sfa_c8::MAX_QUERY_COUNT || queryCount < batchSize ||
+        batchSize > INT32_MAX / hisparse_fused_copy_sfa_c8::MAX_QUERY_COUNT ||
         queryCount > static_cast<int64_t>(hisparse_fused_copy_sfa_c8::MAX_QUERY_COUNT) * batchSize) {
         return ge::GRAPH_FAILED;
     }
@@ -107,11 +107,15 @@ ge::graphStatus CheckParameters(gert::TilingContext *context)
     for (uint32_t index : {HBM_KV_INDEX, DRAM_KV_INDEX}) {
         const auto &shape = context->GetInputShape(index)->GetOriginShape();
         if (shape.GetDimNum() != 4 || shape.GetDim(0) <= 0 || shape.GetDim(0) > UINT32_MAX ||
-            shape.GetDim(1) != hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE ||
+            !hisparse_fused_copy_sfa_c8::IsSupportedKvBlockSize(shape.GetDim(1)) ||
             shape.GetDim(2) != hisparse_fused_copy_sfa_c8::KV_HEAD_COUNT ||
             shape.GetDim(3) != hisparse_fused_copy_sfa_c8::PACKED_KV_ROW_BYTES) {
             return ge::GRAPH_FAILED;
         }
+    }
+    const int64_t blockSize = context->GetInputShape(HBM_KV_INDEX)->GetOriginShape().GetDim(1);
+    if (blockSize != context->GetInputShape(DRAM_KV_INDEX)->GetOriginShape().GetDim(1)) {
+        return ge::GRAPH_FAILED;
     }
     const auto *attrs = context->GetAttrs();
     for (uint32_t index = SOURCE_TABLE_INDEX; index <= HOT_TABLE_INDEX; ++index) {
@@ -125,7 +129,7 @@ ge::graphStatus CheckParameters(gert::TilingContext *context)
     for (uint32_t index : {HBM_KV_INDEX, DRAM_KV_INDEX}) {
         const auto *stride = attrs->GetInt(HBM_STRIDE_ATTR + index - HBM_KV_INDEX);
         const int64_t blocks = context->GetInputShape(index)->GetOriginShape().GetDim(0);
-        if (stride == nullptr || *stride < static_cast<int64_t>(hisparse_fused_copy_sfa_c8::DENSE_PAGE_BYTES) ||
+        if (stride == nullptr || *stride < hisparse_fused_copy_sfa_c8::DensePageBytes(blockSize) ||
             *stride > INT64_MAX / blocks) {
             return ge::GRAPH_FAILED;
         }
@@ -184,7 +188,13 @@ ge::graphStatus TilingHisparseFusedCopySfaC8(gert::TilingContext *context)
     tilingData.baseParams.set_sparseBlockCount(hisparse_fused_copy_sfa_c8::TOPK_CAPACITY);
     tilingData.baseParams.set_sparseMode(0);
     tilingData.baseParams.set_outputLayout(1);
-    tilingData.baseParams.set_blockSize(hisparse_fused_copy_sfa_c8::CACHE_BLOCK_SIZE);
+    const uint32_t blockSize = static_cast<uint32_t>(hbmKv.GetDim(1));
+    tilingData.baseParams.set_blockSize(blockSize);
+    uint32_t blockShift = 0;
+    for (uint32_t n = blockSize; n > 1; n >>= 1) {
+        ++blockShift;
+    }
+    tilingData.set_blockShift(blockShift);
     tilingData.baseParams.set_maxBlockNumPerBatch(static_cast<uint32_t>(hotTable.GetDim(1)));
     tilingData.baseParams.set_isActualLenDimsNull(0);
     tilingData.baseParams.set_isActualLenDimsKVNull(0);

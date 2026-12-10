@@ -24,14 +24,20 @@ namespace hisparse_fused_copy_sfa_c8 {
 using namespace AscendC;
 
 __aicore__ inline int64_t RowOffsetInRequest(GlobalTensor<int32_t> &table, uint32_t width,
-    uint32_t blocks, uint64_t tableRow, uint64_t pageStride, int32_t token, bool allowBlockZero = false)
+    uint32_t blocks, uint64_t tableRow, uint64_t pageStride, int32_t token,
+    const HisparseFusedCopySfaC8TilingData &td, bool allowBlockZero = false)
 {
-    if (token < 0 || static_cast<uint32_t>(token) / CACHE_BLOCK_SIZE >= width) return -1;
-    const int32_t block = table.GetValue(tableRow + token / CACHE_BLOCK_SIZE);
-    return PackedRowOffset(block, blocks, pageStride, token, allowBlockZero);
+    if (token < 0) return -1;
+    const auto row = static_cast<uint32_t>(token);
+    const uint32_t page = row >> td.blockShift;
+    if (page >= width) return -1;
+    const int32_t block = table.GetValue(tableRow + page);
+    return PackedRowOffset(block, blocks, pageStride, row & (td.baseParams.blockSize - 1), allowBlockZero);
 }
 
 struct CopyRoute {
+    uint32_t activeRequests = 0;
+    uint32_t activeQueries = 0;
     bool copyAll = false;
     bool hasFirstFill = false;
 };
@@ -49,22 +55,24 @@ __aicore__ inline CopyRoute GetCopyRoute(GM_ADDR copyCounts, GM_ADDR firstFill, 
     CopyRoute route;
     int32_t previous = 0;
     for (uint32_t b = 0; b < td.baseParams.batchSize; ++b) {
+        const int32_t end = queries.GetValue(b);
+        // Padding metadata and plan buffers may still contain data from a prior replay.
+        if (IsQueryPadding(previous, end)) break;
+        if (!IsValidQuerySegment(previous, end, td.baseParams.qSeqSize)) return {};
         const int32_t count = copies.GetValue(b);
         const int32_t flag = fill.GetValue(b);
-        const int32_t end = queries.GetValue(b);
-        ASSERT(count >= 0 && count <= COPY_CAPACITY);
-        ASSERT(flag == 0 || flag == 1);
-        ASSERT(IsValidQuerySegment(previous, end, td.baseParams.qSeqSize));
-        ASSERT(keys.GetValue(b) >= end - previous);
+        if (count < 0 || count > static_cast<int32_t>(COPY_CAPACITY) || (flag != 0 && flag != 1) ||
+            keys.GetValue(b) < end - previous) return {};
         route.copyAll |= NeedsUnionCopy(count);
-        route.hasFirstFill |= flag == 1;
+        route.hasFirstFill |= flag == 1 && count != 0;
+        ++route.activeRequests;
         for (int32_t t = previous; t < end; ++t) {
             const int32_t miss = misses.GetValue(t);
-            ASSERT(miss >= 0 && miss <= TOPK_CAPACITY && miss <= count);
+            ASSERT(miss >= 0 && miss <= static_cast<int32_t>(TOPK_CAPACITY) && miss <= count);
         }
         previous = end;
     }
-    ASSERT(previous == td.baseParams.qSeqSize);
+    route.activeQueries = static_cast<uint32_t>(previous);
     return route;
 }
 
@@ -103,10 +111,10 @@ __aicore__ inline void UnionCopy(TPipe &pipe, GM_ADDR hbm, GM_ADDR dram,
                 const uint64_t p = static_cast<uint64_t>(b) * COPY_CAPACITY + i;
                 const auto so = RowOffsetInRequest(source, td.sourceWidth,
                     td.dramPhysicalBlocks, static_cast<uint64_t>(b) * td.sourceTableStride,
-                    td.dramPageStride, sources.GetValue(p));
+                    td.dramPageStride, sources.GetValue(p), td);
                 const auto dest = RowOffsetInRequest(hot, td.hotWidth,
                     td.hbmPhysicalBlocks, static_cast<uint64_t>(b) * td.hotTableStride,
-                    td.hbmPageStride, dests.GetValue(p), true);
+                    td.hbmPageStride, dests.GetValue(p), td, true);
                 ASSERT(so >= 0 && dest >= 0);
                 if (so < 0 || dest < 0) continue;
                 const uint32_t slot = issued % 2;
